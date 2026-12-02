@@ -1,3 +1,5 @@
+import { add, format, parseISO } from 'date-fns'
+
 // lib/vitalify-billing.ts
 // Billing for the Vitalify app add-on ($99 MXN / 30-day cycle).
 //
@@ -45,4 +47,24 @@ export function calculateAppSyncCharge(
 /** Paid-through date for a fresh app activation today: today + one 30-day cycle. */
 export function calculateInitialAppPaidUntil(today: Date = new Date()): Date {
   return new Date(today.getTime() + APP_CYCLE_DAYS * MS_PER_DAY)
+}
+
+export function gymCalendarDate(value = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Hermosillo', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(value)
+  return ['year', 'month', 'day'].map(type => parts.find(part => part.type === type)?.value).join('-')
+}
+
+export function gymRenewalEndDate(duration: string, today: string, currentEnd?: string | null): string {
+  const base = parseISO(currentEnd && currentEnd > today ? currentEnd : today)
+  const count = parseInt(duration, 10) || 1
+  if (duration.includes('year')) return format(add(base, { years: count }), 'yyyy-MM-dd')
+  if (duration.includes('mon')) return format(add(base, { months: count }), 'yyyy-MM-dd')
+  if (duration.includes('day')) return format(add(base, { days: count }), 'yyyy-MM-dd')
+  return format(add(base, { months: 1 }), 'yyyy-MM-dd')
+}
+
+export function standaloneRenewalEndDate(today: string, paidUntil: string | null): string {
+  return gymRenewalEndDate(`${APP_CYCLE_DAYS} days`, today, paidUntil)
 }

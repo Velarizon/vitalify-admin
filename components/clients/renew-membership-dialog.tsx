@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
@@ -24,6 +24,7 @@ import { cn } from '@/lib/utils'
 import { Switch } from '@/components/ui/switch'
 import { MOBILE_APP_ADDON_PRICE, calculateAppSyncCharge } from '@/lib/vitalify-billing'
 import { VitalifyInviteDialog, VitalifyInvite } from './vitalify-invite-dialog'
+import { requestVitalifyRenewal, VitalifyRenewalQuote, VitalifyRenewalReceipt, VitalifyRenewalRequestError } from '@/lib/vitalify/renewal'
 
 interface Props {
   client: {
@@ -47,6 +48,7 @@ interface Props {
   open: boolean
   onClose: () => void
   onSuccess: () => void
+  onReceipt: (receipt: VitalifyRenewalReceipt, phone?: string | null) => void
   gymRegistered?: boolean
 }
 
@@ -58,7 +60,7 @@ const PAYMENT_METHODS = [
 
 const terminalDate = (date: string) => `${date}T23:59:59.000Z`
 
-export function RenewMembershipDialog({ client, open, onClose, onSuccess, gymRegistered = false }: Props) {
+export function RenewMembershipDialog({ client, open, onClose, onSuccess, onReceipt, gymRegistered = false }: Props) {
   const { userData } = useAuthStore()
   const { selectedLocation } = usePreferencesStore()
   const [loading, setLoading] = useState(false)
@@ -67,6 +69,10 @@ export function RenewMembershipDialog({ client, open, onClose, onSuccess, gymReg
   const [paymentMethod, setPaymentMethod] = useState<string>('cash')
   const [mobileApp, setMobileApp] = useState(false)
   const [invite, setInvite] = useState<VitalifyInvite | null>(null)
+  const [allowGymOnly, setAllowGymOnly] = useState(false)
+  const [verifiedQuote, setVerifiedQuote] = useState<{ key: string; quote: Extract<VitalifyRenewalQuote, { status: 'linked' }> } | null>(null)
+  const currentOrder = useRef<string | null>(null)
+  const submitting = useRef(false)
 
   // App Móvil can only be offered if the gym is registered AND we have an email
   // to enroll the member with.
@@ -103,6 +109,9 @@ export function RenewMembershipDialog({ client, open, onClose, onSuccess, gymReg
       setPaymentMethod('cash')
       setPlans([])
       setMobileApp(false)
+      setAllowGymOnly(false)
+      setVerifiedQuote(null)
+      currentOrder.current = null
     }
   }, [open])
 
@@ -131,12 +140,16 @@ export function RenewMembershipDialog({ client, open, onClose, onSuccess, gymReg
   // - enrolled but not synced -> prorated catch-up to the new end date
   //   (calculateAppSyncCharge falls back to the flat price itself if there's
   //   no paid-until baseline, or the gap is bigger than a full cycle)
-  const appAddonAmount = !hasApp || isAppSynced || !nextEndDate
+  const quoteKey = `${client?.id}:${selectedLocation?.location.id}:${selectedPlanId}`
+  const quote = verifiedQuote?.key === quoteKey ? verifiedQuote.quote : null
+  const estimatedAddon = !hasApp || isAppSynced || !nextEndDate
     ? MOBILE_APP_ADDON_PRICE
     : calculateAppSyncCharge(client?.vitalify_app_paid_until ?? null, nextEndDate)
+  const appAddonAmount = quote?.addonAmount ?? estimatedAddon
 
   const handleRenew = async () => {
-    if (!client || !selectedPlan || !selectedLocation || !userData) return
+    if (!client || !selectedPlan || !selectedLocation || !userData || submitting.current) return
+    submitting.current = true
     setLoading(true)
     const toastId = toast.loading('Procesando renovación...')
 
@@ -147,6 +160,34 @@ export function RenewMembershipDialog({ client, open, onClose, onSuccess, gymReg
       const planDuration = selectedPlan.duration ?? '1 month'
       const planPrice = selectedPlan.price ?? 0
       const endDateValue = format(calculateEndDate(planDuration, getRenewalBaseDate()), 'yyyy-MM-dd')
+      const addMobileApp = mobileApp && canMobileApp
+      if (addMobileApp) {
+        const selection = { clientId: client.id, locationId: selectedLocation.location.id, planId: selectedPlan.id }
+        const verified = quote ?? await requestVitalifyRenewal<VitalifyRenewalQuote>({ ...selection, action: 'quote' }).catch(error => {
+          if (!currentOrder.current) setAllowGymOnly(true)
+          throw error
+        })
+        if (verified.status === 'linked') {
+          if (!quote && (verified.paidUntil !== endDateValue || verified.amount !== planPrice + appAddonAmount)) {
+            setVerifiedQuote({ key: quoteKey, quote: verified })
+            toast.info('Revisa el importe y la vigencia actualizados antes de confirmar.', { id: toastId })
+            return
+          }
+          currentOrder.current ??= crypto.randomUUID()
+          setVerifiedQuote({ key: quoteKey, quote: verified })
+          const receipt = await requestVitalifyRenewal<VitalifyRenewalReceipt>({
+            ...selection, action: 'checkout', orderId: currentOrder.current,
+            paidUntil: verified.paidUntil, amount: verified.amount, paymentMethod,
+          })
+          toast.success('Pago registrado', { id: toastId })
+          onSuccess()
+          onClose()
+          onReceipt(receipt, client.phone_number)
+          void Terminal.updateEndDate({ user_id: String(client.id), end_date: terminalDate(receipt.paidUntil) })
+            .catch(() => toast.warning('No se pudo actualizar la fecha en la terminal. El pago ya está registrado.'))
+          return
+        }
+      }
       const activeShift = await getBrowserActiveShift(selectedLocation.location.id)
 
       const subscription = currentSubscription
@@ -163,7 +204,6 @@ export function RenewMembershipDialog({ client, open, onClose, onSuccess, gymReg
           end_date: endDateValue,
         })
 
-      const addMobileApp = mobileApp && canMobileApp
       await createBrowserPayment({
         subscription_id: subscription.id,
         amount: planPrice + (addMobileApp ? appAddonAmount : 0),
@@ -228,9 +268,11 @@ export function RenewMembershipDialog({ client, open, onClose, onSuccess, gymReg
       onSuccess()
       onClose()
       if (inviteToShow) setInvite(inviteToShow)
-    } catch (e: any) {
-      toast.error(e.message, { id: toastId })
+    } catch (error) {
+      if (error instanceof VitalifyRenewalRequestError && error.status === 409) setVerifiedQuote(null)
+      toast.error(error instanceof Error ? error.message : 'No se pudo completar la renovación', { id: toastId })
     } finally {
+      submitting.current = false
       setLoading(false)
     }
   }
@@ -242,7 +284,7 @@ export function RenewMembershipDialog({ client, open, onClose, onSuccess, gymReg
 
   return (
     <>
-    <Dialog open={open} onOpenChange={v => !v && onClose()}>
+    <Dialog open={open} onOpenChange={v => !v && !loading && onClose()}>
       <DialogContent className="sm:max-w-md bg-card border-border/40 shadow-[0_0_50px_rgba(0,0,0,0.5)]">
         <DialogHeader className="pb-2">
           <DialogTitle className="text-lg font-bold text-foreground">Renovar Membresía</DialogTitle>
@@ -316,7 +358,7 @@ export function RenewMembershipDialog({ client, open, onClose, onSuccess, gymReg
                   </p>
                 </div>
               </div>
-              {isAppSynced
+              {isAppSynced && !allowGymOnly
                 ? <Switch checked disabled />
                 : <Switch checked={mobileApp} onCheckedChange={setMobileApp} />}
             </div>
@@ -348,7 +390,7 @@ export function RenewMembershipDialog({ client, open, onClose, onSuccess, gymReg
               <div className="flex items-center justify-between px-4 py-3">
                 <span className="text-xs text-muted-foreground">Expiración</span>
                 <span className="text-xs font-semibold text-foreground font-mono uppercase">
-                  {format(nextEndDate, 'dd MMM yyyy', { locale: es })}
+                  {format(quote && mobileApp && canMobileApp ? parseISO(quote.paidUntil) : nextEndDate, 'dd MMM yyyy', { locale: es })}
                 </span>
               </div>
             </div>
@@ -360,6 +402,7 @@ export function RenewMembershipDialog({ client, open, onClose, onSuccess, gymReg
           <Button
             variant="outline"
             onClick={onClose}
+            disabled={loading}
             className="flex-1 border-border/40 text-sm hover:bg-secondary transition-colors"
           >
             Cancelar

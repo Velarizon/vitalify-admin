@@ -15,7 +15,7 @@ function assertConfigured() {
   }
 }
 
-async function invoke<T>(fn: string, body: unknown, extraHeaders: Record<string, string> = {}): Promise<T> {
+async function invoke<T>(fn: string, body: unknown, extraHeaders: Record<string, string> = {}, signal?: AbortSignal): Promise<T> {
   assertConfigured()
   const res = await fetch(`${URL}/functions/v1/${fn}`, {
     method: 'POST',
@@ -26,6 +26,7 @@ async function invoke<T>(fn: string, body: unknown, extraHeaders: Record<string,
       ...extraHeaders,
     },
     body: JSON.stringify(body),
+    signal,
   })
 
   let payload: any = null
@@ -93,4 +94,15 @@ export function createGymMember(input: {
     throw new Error('Integración Vitalify no configurada (falta VITALIFY_INTEGRATION_SECRET)')
   }
   return invoke<CreateGymMemberResult>('create-gym-member', input, { 'x-vitalify-secret': SECRET })
+}
+
+export function gymRenewal<T>(input: {
+  trainerId: number
+  email: string
+  clientId: number | null
+  orderId?: string
+  paidUntil?: string
+}): Promise<T> {
+  if (!SECRET) throw new Error('Integración Vitalify no configurada')
+  return invoke<T>('gym-renewal', input, { 'x-vitalify-secret': SECRET }, AbortSignal.timeout(8_000))
 }

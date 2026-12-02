@@ -1,5 +1,7 @@
 This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
 
+Para probar el cobro en caja y el canje en Trainer con cuentas ficticias, consulta la [guía del entorno local de renovación](scripts/local-renewal/README.md).
+
 ## Getting Started
 
 First, run the development server:
