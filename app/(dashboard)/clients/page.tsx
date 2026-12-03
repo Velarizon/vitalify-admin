@@ -16,6 +16,10 @@ import { RenewMembershipDialog } from '@/components/clients/renew-membership-dia
 import { ChargeVisitDialog } from '@/components/clients/charge-visit-dialog'
 import { VitalifyEnrollDialog } from '@/components/clients/vitalify-enroll-dialog'
 import { VitalifyInviteDialog, VitalifyInvite } from '@/components/clients/vitalify-invite-dialog'
+import { VitalifyRenewalReceiptDialog } from '@/components/clients/vitalify-renewal-receipt'
+import { requestVitalifyRenewal, VitalifyRenewalReceipt } from '@/lib/vitalify/renewal'
+import { usePreferencesStore } from '@/stores/preferences'
+import { toast } from 'sonner'
 import { MetricCard } from '@/components/shared/metric-card'
 
 
@@ -58,6 +62,7 @@ function statusBadge(client: Client) {
 
 export default function ClientsPage() {
   const { userData } = useAuthStore()
+  const locationId = usePreferencesStore(state => state.selectedLocation?.location.id)
   const [clients, setClients] = useState<Client[]>([])
   const [plans, setPlans] = useState<{ id: number; name: string; price: number | null; duration: string | null }[]>([])
   const [loading, setLoading] = useState(true)
@@ -73,6 +78,20 @@ export default function ClientsPage() {
   const [gymRegistered, setGymRegistered] = useState(false)
   const [enrollingClient, setEnrollingClient] = useState<Client | null>(null)
   const [enrollInvite, setEnrollInvite] = useState<VitalifyInvite | null>(null)
+  const [renewalReceipt, setRenewalReceipt] = useState<{
+    receipt: VitalifyRenewalReceipt; clientId: number; locationId: number; phone?: string | null
+  } | null>(null)
+
+  async function retryVitalifyReceipt() {
+    if (!renewalReceipt) return
+    const { clientId, locationId, receipt } = renewalReceipt
+    try {
+      const result = await requestVitalifyRenewal<VitalifyRenewalReceipt>({ action: 'receipt', clientId, locationId, orderId: receipt.orderId })
+      setRenewalReceipt(current => current?.receipt.orderId === result.orderId ? { ...current, receipt: result } : current)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'No se pudo consultar el pago')
+    }
+  }
 
   const load = useCallback(async () => {
   if (!userData) return
@@ -201,14 +220,14 @@ export default function ClientsPage() {
           >
             <RefreshCw className="h-2.5 w-2.5" /> Renovar
           </Button>
-          {gymRegistered && row.original.email && !row.original.vitalify_client_id && (
+          {gymRegistered && row.original.email && (
             <Button
               variant="outline"
               size="sm"
               className="h-7 px-3 text-[9px] uppercase font-black tracking-[0.15em] gap-1.5 border-white/5 bg-secondary/20 hover:bg-primary/10 hover:text-primary transition-all"
               onClick={() => setEnrollingClient(row.original)}
             >
-              <Smartphone className="h-2.5 w-2.5" /> App
+              <Smartphone className="h-2.5 w-2.5" /> Vitalify
             </Button>
           )}
         </div>
@@ -304,6 +323,9 @@ export default function ClientsPage() {
         onClose={() => setRenewingClient(null)}
         onSuccess={load}
         gymRegistered={gymRegistered}
+        onReceipt={(receipt, phone) => {
+          if (renewingClient && locationId) setRenewalReceipt({ receipt, phone, clientId: renewingClient.id, locationId })
+        }}
       />
       <ChargeVisitDialog
         open={showVisit}
@@ -315,8 +337,18 @@ export default function ClientsPage() {
         open={!!enrollingClient}
         onClose={() => setEnrollingClient(null)}
         onEnrolled={(invite) => { setEnrollingClient(null); setEnrollInvite(invite); load() }}
+        onReceipt={(receipt, phone) => {
+          if (enrollingClient && locationId) setRenewalReceipt({ receipt, phone, clientId: enrollingClient.id, locationId })
+          load()
+        }}
       />
       <VitalifyInviteDialog invite={enrollInvite} onClose={() => setEnrollInvite(null)} />
+      <VitalifyRenewalReceiptDialog
+        receipt={renewalReceipt?.receipt ?? null}
+        phone={renewalReceipt?.phone}
+        onClose={() => setRenewalReceipt(null)}
+        onRefresh={retryVitalifyReceipt}
+      />
     </div>
   )
 }
